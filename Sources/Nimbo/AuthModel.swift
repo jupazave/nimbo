@@ -1,0 +1,301 @@
+import AppKit
+import Foundation
+import ServiceManagement
+import UserNotifications
+
+enum AuthState: Equatable {
+    case checking
+    case valid
+    case expired(String)
+    case notLoggedIn
+    case cliMissing
+    case error(String)
+
+    /// Higher is worse; drives the menu bar icon color.
+    var severity: Int {
+        switch self {
+        case .valid: return 0
+        case .checking: return 1
+        case .cliMissing, .error: return 2
+        case .expired, .notLoggedIn: return 3
+        }
+    }
+}
+
+enum ADCState: Equatable {
+    case unknown
+    case valid
+    case notConfigured
+    case expired
+}
+
+struct AWSProfile: Identifiable, Equatable {
+    let name: String
+    var state: AuthState
+    var identity: String?
+    var usesSSO: Bool
+    /// The profile has never had credentials (e.g. only a region). It doesn't turn the icon red.
+    var neverConfigured: Bool { state == .notLoggedIn }
+    var id: String { name }
+}
+
+enum LoginTarget {
+    case gcloud(updateADC: Bool)
+    case gcloudADC
+    case aws(profile: String)
+}
+
+@MainActor
+final class AuthModel: ObservableObject {
+    // Google Cloud
+    @Published private(set) var state: AuthState = .checking
+    @Published private(set) var adc: ADCState = .unknown
+    @Published private(set) var account: String?
+    @Published private(set) var project: String?
+    @Published private(set) var accounts: [String] = []
+
+    // AWS
+    @Published private(set) var awsAvailable = false
+    @Published private(set) var awsProfiles: [AWSProfile] = []
+
+    @Published private(set) var lastChecked: Date?
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var loginInProgress = false
+    @Published private(set) var loginMessage: String?
+    @Published private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    private var loginProcess: CLIProcess?
+    private var timer: Timer?
+    private var refreshTask: Task<Void, Never>?
+    private let checkInterval: TimeInterval = 5 * 60
+
+    /// Worst state across every provider, for the menu bar icon.
+    var overallState: AuthState {
+        let aws = awsProfiles.filter { !$0.neverConfigured }.map(\.state)
+        return ([state] + aws).max(by: { $0.severity < $1.severity }) ?? state
+    }
+
+    init() {
+        Task { await refresh() }
+        timer = Timer.scheduledTimer(withTimeInterval: checkInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refresh() }
+        }
+        // Tokens often die while the Mac sleeps; re-check right after wake.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(5)) // give the network a moment
+                await self?.refresh()
+            }
+        }
+    }
+
+    // MARK: - Checking
+
+    /// Runs a check, or waits for the one already in flight.
+    func refresh() async {
+        if let refreshTask { return await refreshTask.value }
+        guard !loginInProgress else { return }
+        let task = Task { await performRefresh() }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+    }
+
+    private func performRefresh() async {
+        isRefreshing = true
+        defer { isRefreshing = false; lastChecked = Date() }
+
+        async let gcloud: Void = refreshGCloud()
+        async let aws: Void = refreshAWS()
+        _ = await (gcloud, aws)
+    }
+
+    private func refreshGCloud() async {
+        let previous = state
+
+        let config = await CLIProcess.run("gcloud", ["config", "list", "--format=json"])
+        if config.status == 127 || config.stderr.contains("command not found") {
+            state = .cliMissing
+            return
+        }
+        if let json = try? JSONSerialization.jsonObject(with: Data(config.stdout.utf8)) as? [String: Any],
+           let core = json["core"] as? [String: Any] {
+            account = core["account"] as? String
+            project = core["project"] as? String
+        } else {
+            account = nil
+            project = nil
+        }
+
+        let list = await CLIProcess.run("gcloud", ["auth", "list", "--format=value(account)"])
+        accounts = list.stdout.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+
+        async let adcResult = CLIProcess.run("gcloud", ["auth", "application-default", "print-access-token"])
+
+        if let account, accounts.contains(account) {
+            let token = await CLIProcess.run("gcloud", ["auth", "print-access-token"])
+            state = Self.classify(token, tool: "gcloud")
+        } else {
+            state = .notLoggedIn
+        }
+
+        let adcToken = await adcResult
+        if adcToken.ok {
+            adc = .valid
+        } else if adcToken.stderr.contains("not found") || adcToken.stderr.contains("could not find") {
+            adc = .notConfigured
+        } else {
+            adc = .expired
+        }
+
+        if previous == .valid, case .expired = state {
+            notifyExpired(title: "Tu sesión de gcloud expiró", id: "gcloud", userInfo: ["provider": "gcloud"])
+        }
+    }
+
+    private func refreshAWS() async {
+        let list = await CLIProcess.run("aws", ["configure", "list-profiles"])
+        if list.status == 127 || list.stderr.contains("command not found") {
+            awsAvailable = false
+            awsProfiles = []
+            return
+        }
+        awsAvailable = true
+        let names = list.stdout.split(separator: "\n").map(String.init).filter { !$0.isEmpty }.prefix(10)
+
+        let results = await withTaskGroup(of: AWSProfile.self) { group in
+            for name in names {
+                group.addTask { await Self.checkAWSProfile(name) }
+            }
+            var out: [AWSProfile] = []
+            for await p in group { out.append(p) }
+            return out
+        }
+        let previous = Dictionary(uniqueKeysWithValues: awsProfiles.map { ($0.name, $0.state) })
+        awsProfiles = names.compactMap { name in results.first { $0.name == name } }
+
+        for profile in awsProfiles {
+            if previous[profile.name] == .valid, case .expired = profile.state {
+                notifyExpired(title: "Tu sesión de AWS (\(profile.name)) expiró",
+                              id: "aws-\(profile.name)",
+                              userInfo: ["provider": "aws", "profile": profile.name])
+            }
+        }
+    }
+
+    nonisolated private static func checkAWSProfile(_ name: String) async -> AWSProfile {
+        async let identity = CLIProcess.run("aws", ["sts", "get-caller-identity", "--profile", name, "--output", "json"], timeout: 30)
+        async let ssoURL = CLIProcess.run("aws", ["configure", "get", "sso_start_url", "--profile", name])
+        async let ssoSession = CLIProcess.run("aws", ["configure", "get", "sso_session", "--profile", name])
+
+        let result = await identity
+        let url = await ssoURL.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let session = await ssoSession.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesSSO = !url.isEmpty || !session.isEmpty
+
+        var state: AuthState
+        var display: String?
+        if result.ok {
+            state = .valid
+            if let json = try? JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: Any],
+               let arn = json["Arn"] as? String {
+                // arn:aws:sts::123456789012:assumed-role/Role/session -> "123456789012 · assumed-role/Role/session"
+                let parts = arn.split(separator: ":", maxSplits: 5, omittingEmptySubsequences: false)
+                display = parts.count == 6 ? "\(parts[4]) · \(parts[5])" : arn
+            }
+        } else if result.stderr.contains("Unable to locate credentials") {
+            state = .notLoggedIn
+        } else {
+            state = classify(result, tool: "aws")
+        }
+        return AWSProfile(name: name, state: state, identity: display, usesSSO: usesSSO)
+    }
+
+    nonisolated private static func classify(_ result: CommandResult, tool: String) -> AuthState {
+        if result.ok { return .valid }
+        if result.timedOut { return .error("\(tool) tardó demasiado en responder") }
+        let s = result.stderr.lowercased()
+        let expiredHints = ["reauthenticat", "refresh", "invalid_grant", "invalid_rapt", "auth login",
+                            "expired", "aws login", "sso login", "token is invalid"]
+        return expiredHints.contains(where: s.contains) ? .expired(result.errorSummary) : .error(result.errorSummary)
+    }
+
+    // MARK: - Login
+
+    func login(_ target: LoginTarget) {
+        guard !loginInProgress else { return }
+        let tool: String, args: [String], label: String
+        switch target {
+        case .gcloud(let updateADC):
+            tool = "gcloud"; label = "gcloud"
+            args = ["auth", "login"] + (updateADC ? ["--update-adc"] : [])
+        case .gcloudADC:
+            tool = "gcloud"; label = "ADC"
+            args = ["auth", "application-default", "login"]
+        case .aws(let profile):
+            tool = "aws"; label = "AWS (\(profile))"
+            let usesSSO = awsProfiles.first { $0.name == profile }?.usesSSO ?? false
+            args = (usesSSO ? ["sso", "login"] : ["login"]) + ["--profile", profile]
+        }
+
+        loginInProgress = true
+        loginMessage = "Completa el login de \(label) en tu navegador…"
+        let process = CLIProcess(tool, args, interactive: true)
+        loginProcess = process
+
+        Task {
+            // No timeout: the CLI waits for the browser redirect. Use "Cancelar login" to abort.
+            let result = await process.run(timeout: nil)
+            loginProcess = nil
+            loginInProgress = false
+            if result.ok {
+                loginMessage = nil
+            } else if result.status == 15 {
+                loginMessage = "Login cancelado"
+            } else {
+                loginMessage = "Login de \(label) falló: \(result.errorSummary)"
+            }
+            await refresh()
+        }
+    }
+
+    func cancelLogin() {
+        loginProcess?.cancel()
+    }
+
+    func switchAccount(_ newAccount: String) {
+        Task {
+            _ = await CLIProcess.run("gcloud", ["config", "set", "account", newAccount])
+            await refresh()
+        }
+    }
+
+    // MARK: - Launch at login
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            loginMessage = "No se pudo cambiar el inicio automático: \(error.localizedDescription)"
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    // MARK: - Notifications
+
+    private func notifyExpired(title: String, id: String, userInfo: [String: String]) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = "Haz clic para volver a iniciar sesión."
+        content.sound = .default
+        content.userInfo = userInfo
+        let request = UNNotificationRequest(identifier: "expired-\(id)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+}
