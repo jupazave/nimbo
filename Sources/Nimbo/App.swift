@@ -43,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                         print("  \(p.name): state=\(p.state) sso=\(p.usesSSO) identity=\(p.identity ?? "-")")
                     }
                 }
+                if model.isEnabled(.heroku) {
+                    print("heroku: available=\(model.herokuAvailable) state=\(model.herokuState) account=\(model.herokuAccount ?? "-")")
+                }
                 print("overall=\(model.overallState)")
                 exit(0)
             }
@@ -73,6 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in
             if info["provider"] as? String == "aws", let profile {
                 self.model.login(.aws(profile: profile))
+            } else if info["provider"] as? String == "heroku" {
+                self.model.login(.heroku)
             } else {
                 self.model.login(.gcloud(updateADC: false))
             }
@@ -161,6 +166,25 @@ struct MenuContent: View {
             }
         }
 
+        if model.isEnabled(.heroku) && model.herokuAvailable {
+            if model.isEnabled(.gcloud) || (model.isEnabled(.aws) && model.awsAvailable) { Divider() }
+            Section("Heroku") {
+                Text(herokuTitle)
+                if let account = model.herokuAccount {
+                    Text("Cuenta: \(account)")
+                }
+                if let detail = detail(for: model.herokuState, missingHint: nil) {
+                    Text(detail)
+                }
+                if !model.loginInProgress {
+                    Button(needsLogin(model.herokuState) ? "Iniciar sesión (heroku login)" : "Volver a iniciar sesión en Heroku") {
+                        model.login(.heroku)
+                    }
+                    .keyboardShortcut("l", modifiers: [.command, .option])
+                }
+            }
+        }
+
         Divider()
 
         Button("Verificar ahora") { Task { await model.refresh() } }
@@ -227,6 +251,17 @@ struct MenuContent: View {
         case .notLoggedIn: return "⛔️ Sin sesión de gcloud"
         case .cliMissing: return "⚠️ No se encontró gcloud"
         case .error: return "⚠️ No se pudo verificar gcloud"
+        }
+    }
+
+    private var herokuTitle: String {
+        switch model.herokuState {
+        case .checking: return "Verificando Heroku…"
+        case .valid: return "✅ Sesión de Heroku activa"
+        case .expired: return "⛔️ Sesión de Heroku expirada"
+        case .notLoggedIn: return "⛔️ Sin sesión de Heroku"
+        case .cliMissing: return "⚠️ No se encontró heroku"
+        case .error: return "⚠️ No se pudo verificar Heroku"
         }
     }
 

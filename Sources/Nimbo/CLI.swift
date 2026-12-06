@@ -11,12 +11,12 @@ struct CommandResult {
     /// First meaningful line of stderr (gcloud prefixes errors with "ERROR: (...)").
     var errorSummary: String {
         let lines = stderr.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-        let line = lines.first(where: { $0.hasPrefix("ERROR") || $0.contains("[ERROR]") || $0.hasPrefix("An error occurred") || $0.hasPrefix("Unable to") }) ?? lines.first(where: { !$0.isEmpty }) ?? "Error desconocido"
+        let line = lines.first(where: { $0.hasPrefix("ERROR") || $0.contains("[ERROR]") || $0.hasPrefix("An error occurred") || $0.hasPrefix("Unable to") || $0.contains("Error:") }) ?? lines.first(where: { !$0.isEmpty }) ?? "Error desconocido"
         // Strip "ERROR: (gcloud.auth.print-access-token) " (gcloud) or "aws: [ERROR]: " (aws).
         if line.hasPrefix("ERROR: ("), let range = line.range(of: ") ") {
             return String(line[range.upperBound...])
         }
-        if let range = line.range(of: "[ERROR]: ") {
+        if let range = line.range(of: "[ERROR]: ") ?? line.range(of: "Error: ") {
             return String(line[range.upperBound...])
         }
         return line
@@ -30,11 +30,14 @@ final class CLIProcess: @unchecked Sendable {
     private let tool: String
     private let args: [String]
     private let interactive: Bool
+    /// Text written to the CLI's stdin (e.g. the Enter `heroku login` waits for). nil = /dev/null.
+    private let input: String?
 
-    init(_ tool: String, _ args: [String], interactive: Bool = false) {
+    init(_ tool: String, _ args: [String], interactive: Bool = false, input: String? = nil) {
         self.tool = tool
         self.args = args
         self.interactive = interactive
+        self.input = input
     }
 
     static func run(_ tool: String, _ args: [String], timeout: TimeInterval = 45) async -> CommandResult {
@@ -74,7 +77,8 @@ final class CLIProcess: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = ["-lc", command]
         process.environment = env
-        process.standardInput = FileHandle.nullDevice
+        let inPipe: Pipe? = input == nil ? nil : Pipe()
+        process.standardInput = inPipe ?? FileHandle.nullDevice
 
         let outPipe = Pipe(), errPipe = Pipe()
         process.standardOutput = outPipe
@@ -84,6 +88,10 @@ final class CLIProcess: @unchecked Sendable {
             try process.run()
         } catch {
             return CommandResult(status: -1, stdout: "", stderr: "No se pudo ejecutar zsh: \(error.localizedDescription)", timedOut: false)
+        }
+        if let inPipe, let input {
+            inPipe.fileHandleForWriting.write(Data(input.utf8))
+            try? inPipe.fileHandleForWriting.close()
         }
 
         var timedOut = false

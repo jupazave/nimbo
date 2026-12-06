@@ -44,6 +44,7 @@ struct AWSProfile: Identifiable, Equatable {
 enum Provider: String, CaseIterable, Identifiable {
     case gcloud
     case aws
+    case heroku
 
     var id: String { rawValue }
 
@@ -51,6 +52,7 @@ enum Provider: String, CaseIterable, Identifiable {
         switch self {
         case .gcloud: return "Google Cloud"
         case .aws: return "AWS"
+        case .heroku: return "Heroku"
         }
     }
 
@@ -71,6 +73,7 @@ enum LoginTarget {
     case gcloud(updateADC: Bool)
     case gcloudADC
     case aws(profile: String)
+    case heroku
 }
 
 @MainActor
@@ -85,6 +88,11 @@ final class AuthModel: ObservableObject {
     // AWS
     @Published private(set) var awsAvailable = false
     @Published private(set) var awsProfiles: [AWSProfile] = []
+
+    // Heroku
+    @Published private(set) var herokuAvailable = false
+    @Published private(set) var herokuState: AuthState = .checking
+    @Published private(set) var herokuAccount: String?
 
     @Published private(set) var enabledProviders: Set<Provider> = Provider.loadEnabled()
 
@@ -104,6 +112,7 @@ final class AuthModel: ObservableObject {
         var states: [AuthState] = []
         if isEnabled(.gcloud) { states.append(state) }
         if isEnabled(.aws) { states += awsProfiles.filter { !$0.neverConfigured }.map(\.state) }
+        if isEnabled(.heroku) && herokuAvailable { states.append(herokuState) }
         // Nothing to watch (or AWS without profiles yet): neutral icon.
         return states.max(by: { $0.severity < $1.severity }) ?? (enabledProviders.isEmpty ? .checking : .valid)
     }
@@ -120,6 +129,8 @@ final class AuthModel: ObservableObject {
                 state = .checking; adc = .unknown; account = nil; project = nil; accounts = []
             case .aws:
                 awsAvailable = false; awsProfiles = []
+            case .heroku:
+                herokuAvailable = false; herokuState = .checking; herokuAccount = nil
             }
         }
         Task { await refresh() }
@@ -159,7 +170,8 @@ final class AuthModel: ObservableObject {
 
         async let gcloud: Void = isEnabled(.gcloud) ? refreshGCloud() : ()
         async let aws: Void = isEnabled(.aws) ? refreshAWS() : ()
-        _ = await (gcloud, aws)
+        async let heroku: Void = isEnabled(.heroku) ? refreshHeroku() : ()
+        _ = await (gcloud, aws, heroku)
     }
 
     private func refreshGCloud() async {
@@ -235,6 +247,37 @@ final class AuthModel: ObservableObject {
         }
     }
 
+    private func refreshHeroku() async {
+        let previous = herokuState
+        let result = await CLIProcess.run("heroku", ["auth:whoami"])
+        if result.status == 127 || result.stderr.contains("command not found") {
+            // Like AWS: without the CLI the section is hidden and doesn't affect the icon.
+            herokuAvailable = false
+            herokuState = .cliMissing
+            herokuAccount = nil
+            return
+        }
+        herokuAvailable = true
+        if result.ok {
+            herokuState = .valid
+            herokuAccount = result.stdout.split(separator: "\n").last.map(String.init)?
+                .trimmingCharacters(in: .whitespaces)
+        } else {
+            herokuAccount = nil
+            let s = result.stderr.lowercased()
+            if s.contains("not logged in") {
+                herokuState = .notLoggedIn
+            } else if s.contains("invalid credentials") || s.contains("unauthorized") {
+                herokuState = .expired(result.errorSummary)
+            } else {
+                herokuState = Self.classify(result, tool: "heroku")
+            }
+        }
+        if previous == .valid, case .expired = herokuState {
+            notifyExpired(title: "Tu sesión de Heroku expiró", id: "heroku", userInfo: ["provider": "heroku"])
+        }
+    }
+
     nonisolated private static func checkAWSProfile(_ name: String) async -> AWSProfile {
         async let identity = CLIProcess.run("aws", ["sts", "get-caller-identity", "--profile", name, "--output", "json"], timeout: 30)
         async let ssoURL = CLIProcess.run("aws", ["configure", "get", "sso_start_url", "--profile", name])
@@ -277,6 +320,7 @@ final class AuthModel: ObservableObject {
     func login(_ target: LoginTarget) {
         guard !loginInProgress else { return }
         let tool: String, args: [String], label: String
+        var input: String?
         switch target {
         case .gcloud(let updateADC):
             tool = "gcloud"; label = "gcloud"
@@ -288,11 +332,16 @@ final class AuthModel: ObservableObject {
             tool = "aws"; label = "AWS (\(profile))"
             let usesSSO = awsProfiles.first { $0.name == profile }?.usesSSO ?? false
             args = (usesSSO ? ["sso", "login"] : ["login"]) + ["--profile", profile]
+        case .heroku:
+            tool = "heroku"; label = "Heroku"
+            args = ["login"]
+            // Without a terminal, `heroku login` waits for Enter before opening the browser.
+            input = "\n"
         }
 
         loginInProgress = true
         loginMessage = "Completa el login de \(label) en tu navegador…"
-        let process = CLIProcess(tool, args, interactive: true)
+        let process = CLIProcess(tool, args, interactive: true, input: input)
         loginProcess = process
 
         Task {

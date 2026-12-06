@@ -1,6 +1,6 @@
 # Nimbo
 
-App de la barra de menú de macOS que muestra si tus sesiones de **Google Cloud** (`gcloud auth login`) y **AWS** (`aws login` / `aws sso login`) siguen vivas, y te deja volver a iniciar sesión sin abrir la terminal.
+App de la barra de menú de macOS que muestra si tus sesiones de **Google Cloud** (`gcloud auth login`), **AWS** (`aws login` / `aws sso login`) y **Heroku** (`heroku login`) siguen vivas, y te deja volver a iniciar sesión sin abrir la terminal.
 
 ## Qué hace
 
@@ -17,14 +17,15 @@ App de la barra de menú de macOS que muestra si tus sesiones de **Google Cloud*
   - *Solo ADC*: `gcloud auth application-default login`
   - *Cancelar login* si cerraste el navegador sin terminar
   - **AWS**: cada perfil de `aws configure list-profiles` con su estado (`aws sts get-caller-identity`) y la identidad. *Iniciar sesión* usa `aws sso login` si el perfil tiene SSO y `aws login` si no (⇧⌘L)
+  - **Heroku**: cuenta de `heroku auth:whoami` y *Iniciar sesión* con `heroku login` (⌥⌘L). Los tokens de Heroku duran 30 días
   - *Verificar ahora* (⌘R)
-  - *Monitorear*: elige qué nubes revisar (Google Cloud, AWS). Se guarda por Mac
+  - *Monitorear*: elige qué nubes revisar (Google Cloud, AWS, Heroku). Se guarda por Mac
   - *Cambiar cuenta*, si tienes varias en `gcloud auth list`
   - *Abrir al iniciar sesión en la Mac*
 
 ## Compilar e instalar
 
-Necesitas Xcode o las Command Line Tools (Swift 6), y `gcloud` y/o `aws`. Si no encuentra `aws`, la sección de AWS no aparece.
+Necesitas Xcode o las Command Line Tools (Swift 6), y `gcloud`, `aws` y/o `heroku`. Si no encuentra `aws` o `heroku`, su sección no aparece.
 
 ```bash
 ./scripts/build-app.sh --install
@@ -36,11 +37,11 @@ Para que arranque sola, activa **Abrir al iniciar sesión en la Mac** en el men�
 
 ## Elegir qué nubes monitorear
 
-Por defecto revisa Google Cloud y AWS. Desde el menú **Monitorear** puedes apagar las que no uses en esa Mac; las apagadas no se revisan, no salen en el menú ni afectan el ícono. También se puede configurar desde la terminal (antes de abrir la app, o reiníciala después):
+Por defecto revisa Google Cloud, AWS y Heroku. Desde el menú **Monitorear** puedes apagar las que no uses en esa Mac; las apagadas no se revisan, no salen en el menú ni afectan el ícono. También se puede configurar desde la terminal (antes de abrir la app, o reiníciala después):
 
 ```bash
-defaults write io.github.jupazave.nimbo enabledProviders -array aws          # solo AWS
-defaults write io.github.jupazave.nimbo enabledProviders -array gcloud aws   # ambas
+defaults write io.github.jupazave.nimbo enabledProviders -array aws heroku          # solo AWS y Heroku
+defaults write io.github.jupazave.nimbo enabledProviders -array gcloud aws heroku   # todas
 defaults delete io.github.jupazave.nimbo enabledProviders                    # volver al default
 ```
 
@@ -55,5 +56,5 @@ Imprime el estado detectado y sale.
 ## Notas
 
 - Los perfiles de AWS que nunca tuvieron credenciales (solo región) se muestran, pero no ponen el ícono en rojo.
-- gcloud y aws se ejecutan con `zsh -l`, así que usa el mismo PATH que tu terminal. Además se agregan `/opt/homebrew/bin`, `/usr/local/bin` y `~/google-cloud-sdk/bin`.
-- La app nunca guarda ni muestra tokens. Solo revisa el código de salida de gcloud y aws.
+- gcloud, aws y heroku se ejecutan con `zsh -l`, así que usa el mismo PATH que tu terminal. Además se agregan `/opt/homebrew/bin`, `/usr/local/bin` y `~/google-cloud-sdk/bin`.
+- La app nunca guarda ni muestra tokens. Solo revisa el código de salida de las CLIs.
