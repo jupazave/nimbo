@@ -35,16 +35,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 await model.refresh()
                 print("providers=\(Provider.allCases.filter(model.isEnabled).map(\.rawValue))")
                 if model.isEnabled(.gcloud) {
-                    print("gcloud: state=\(model.state) adc=\(model.adc) account=\(model.account ?? "-") project=\(model.project ?? "-") accounts=\(model.accounts)")
+                    print("gcloud: state=\(model.state) adc=\(model.adc) account=\(model.account ?? "-") project=\(model.project ?? "-") accounts=\(model.accounts) expires=\(model.gcloudExpiry.map(expiryText) ?? "-")")
                 }
                 if model.isEnabled(.aws) {
                     print("aws: available=\(model.awsAvailable)")
                     for p in model.awsProfiles {
-                        print("  \(p.name): state=\(p.state) sso=\(p.usesSSO) identity=\(p.identity ?? "-")")
+                        print("  \(p.name): state=\(p.state) sso=\(p.usesSSO) identity=\(p.identity ?? "-") expires=\(p.expiry.map(expiryText) ?? "-")")
                     }
                 }
                 if model.isEnabled(.heroku) {
-                    print("heroku: available=\(model.herokuAvailable) state=\(model.herokuState) account=\(model.herokuAccount ?? "-")")
+                    print("heroku: available=\(model.herokuAvailable) state=\(model.herokuState) account=\(model.herokuAccount ?? "-") expires=\(model.herokuExpiry.map(expiryText) ?? "-")")
                 }
                 print("overall=\(model.overallState)")
                 exit(0)
@@ -119,6 +119,27 @@ struct MenuContent: View {
                     Text("Proyecto: \(project)")
                 }
                 Text("ADC: \(adcTitle)")
+                if model.state == .valid, let account = model.account {
+                    if let expiry = model.gcloudExpiry {
+                        Text(expiryText(expiry))
+                    } else if model.gcloudSessionHours[account] != nil {
+                        Text("Vence: inicia sesión de nuevo para calcularlo")
+                    }
+                    Menu("Duración de sesión: \(model.gcloudSessionHours[account].map { "\($0) h" } ?? "no sé")") {
+                        ForEach([nil, 1, 4, 8, 12, 16, 24] as [Int?], id: \.self) { hours in
+                            Button {
+                                model.setGCloudSessionHours(hours, for: account)
+                            } label: {
+                                let title = hours.map { "\($0) horas" } ?? "No sé (no estimar)"
+                                if model.gcloudSessionHours[account] == hours {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    }
+                }
                 if let detail = detail(for: model.state, missingHint: "Instala con: brew install --cask google-cloud-sdk") {
                     Text(detail)
                 }
@@ -173,6 +194,9 @@ struct MenuContent: View {
                 if let account = model.herokuAccount {
                     Text("Cuenta: \(account)")
                 }
+                if let expiry = model.herokuExpiry {
+                    Text(expiryText(expiry))
+                }
                 if let detail = detail(for: model.herokuState, missingHint: nil) {
                     Text(detail)
                 }
@@ -214,6 +238,9 @@ struct MenuContent: View {
         Text("\(emoji(for: profile.state)) Perfil \(profile.name): \(awsTitle(profile.state))")
         if let identity = profile.identity {
             Text(identity)
+        }
+        if let expiry = profile.expiry {
+            Text(expiryText(expiry))
         }
         if let detail = detail(for: profile.state, missingHint: nil) {
             Text(detail)
@@ -295,4 +322,32 @@ struct MenuContent: View {
         case .expired: return "expirado"
         }
     }
+}
+
+
+/// "Vence: hoy 18:30 (en 3 horas)", "Vence a más tardar: …", "Vence aprox.: …".
+@MainActor
+func expiryText(_ expiry: Expiry) -> String {
+    let label: String
+    switch expiry.kind {
+    case .exact: label = "Vence"
+    case .atMost: label = "Vence a más tardar"
+    case .approx: label = "Vence aprox."
+    }
+    let date = expiry.date
+    if date < Date() {
+        return "\(label): ya pasó (\(date.formatted(date: .abbreviated, time: expiry.hasTime ? .shortened : .omitted)))"
+    }
+    let absolute: String
+    if !expiry.hasTime {
+        absolute = date.formatted(date: .abbreviated, time: .omitted)
+    } else if Calendar.current.isDateInToday(date) {
+        absolute = "hoy \(date.formatted(date: .omitted, time: .shortened))"
+    } else if Calendar.current.isDateInTomorrow(date) {
+        absolute = "mañana \(date.formatted(date: .omitted, time: .shortened))"
+    } else {
+        absolute = date.formatted(date: .abbreviated, time: .shortened)
+    }
+    let relative = date.formatted(.relative(presentation: .named))
+    return "\(label): \(absolute) (\(relative))"
 }

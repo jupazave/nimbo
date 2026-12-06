@@ -18,6 +18,7 @@ App de la barra de menú de macOS que muestra si tus sesiones de **Google Cloud*
   - *Cancelar login* si cerraste el navegador sin terminar
   - **AWS**: cada perfil de `aws configure list-profiles` con su estado (`aws sts get-caller-identity`) y la identidad. *Iniciar sesión* usa `aws sso login` si el perfil tiene SSO y `aws login` si no (⇧⌘L)
   - **Heroku**: cuenta de `heroku auth:whoami` y *Iniciar sesión* con `heroku login` (⌥⌘L). Los tokens de Heroku duran 30 días
+  - **Vencimiento** de cada sesión activa (ver abajo)
   - *Verificar ahora* (⌘R)
   - *Monitorear*: elige qué nubes revisar (Google Cloud, AWS, Heroku). Se guarda por Mac
   - *Cambiar cuenta*, si tienes varias en `gcloud auth list`
@@ -44,6 +45,17 @@ defaults write io.github.jupazave.nimbo enabledProviders -array aws heroku      
 defaults write io.github.jupazave.nimbo enabledProviders -array gcloud aws heroku   # todas
 defaults delete io.github.jupazave.nimbo enabledProviders                    # volver al default
 ```
+
+## Cuándo vence cada sesión
+
+| Nube | Qué muestra | De dónde sale |
+|------|-------------|---------------|
+| Heroku | *Vence: 27 dic 2026* | El aviso de `heroku auth:token` (el token nunca se guarda ni se muestra) |
+| AWS (`aws login`) | *Vence a más tardar: hoy 22:55* | Hora del login (`iat` del idToken en `~/.aws/login/cache`) + 12 h, el máximo de AWS. Puede ser antes si tu rol tiene una sesión más corta |
+| AWS (SSO) | *Vence: …* | `expiresAt` del token en `~/.aws/sso/cache` |
+| Google Cloud | *Vence aprox.: …* | Estimado: hora del último login + la *Duración de sesión* que elijas en el menú para esa cuenta |
+
+gcloud no guarda cuándo vence la sesión: la corta la regla de reautenticación de Google Workspace (*Google Cloud session control*, de 1 a 24 h, la define el admin). Por eso hay que elegir la duración. La hora del login se guarda cuando inicias sesión desde Nimbo, o cuando Nimbo ve que la sesión revivió después de un login en la terminal (precisión de ±5 min).
 
 ## Depurar
 
