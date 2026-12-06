@@ -33,10 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if CommandLine.arguments.contains("--check") {
             Task {
                 await model.refresh()
-                print("gcloud: state=\(model.state) adc=\(model.adc) account=\(model.account ?? "-") project=\(model.project ?? "-") accounts=\(model.accounts)")
-                print("aws: available=\(model.awsAvailable)")
-                for p in model.awsProfiles {
-                    print("  \(p.name): state=\(p.state) sso=\(p.usesSSO) identity=\(p.identity ?? "-")")
+                print("providers=\(Provider.allCases.filter(model.isEnabled).map(\.rawValue))")
+                if model.isEnabled(.gcloud) {
+                    print("gcloud: state=\(model.state) adc=\(model.adc) account=\(model.account ?? "-") project=\(model.project ?? "-") accounts=\(model.accounts)")
+                }
+                if model.isEnabled(.aws) {
+                    print("aws: available=\(model.awsAvailable)")
+                    for p in model.awsProfiles {
+                        print("  \(p.name): state=\(p.state) sso=\(p.usesSSO) identity=\(p.identity ?? "-")")
+                    }
                 }
                 print("overall=\(model.overallState)")
                 exit(0)
@@ -94,36 +99,43 @@ struct MenuContent: View {
             Divider()
         }
 
-        Section("Google Cloud") {
-            Text(gcloudTitle)
-            if let account = model.account {
-                Text("Cuenta: \(account)")
-            }
-            if let project = model.project {
-                Text("Proyecto: \(project)")
-            }
-            Text("ADC: \(adcTitle)")
-            if let detail = detail(for: model.state, missingHint: "Instala con: brew install --cask google-cloud-sdk") {
-                Text(detail)
-            }
-            if !model.loginInProgress {
-                Button(needsLogin(model.state) ? "Iniciar sesión (gcloud auth login)" : "Volver a iniciar sesión en gcloud") {
-                    model.login(.gcloud(updateADC: false))
+        if model.enabledProviders.isEmpty {
+            Text("No hay nubes seleccionadas")
+            Text("Elige cuáles monitorear en el menú Monitorear")
+        }
+
+        if model.isEnabled(.gcloud) {
+            Section("Google Cloud") {
+                Text(gcloudTitle)
+                if let account = model.account {
+                    Text("Cuenta: \(account)")
                 }
-                .keyboardShortcut("l")
-                Button("Iniciar sesión + actualizar ADC") { model.login(.gcloud(updateADC: true)) }
-                Button("Solo ADC (application-default login)") { model.login(.gcloudADC) }
-            }
-            if model.accounts.count > 1 {
-                Menu("Cambiar cuenta") {
-                    ForEach(model.accounts, id: \.self) { acct in
-                        Button {
-                            model.switchAccount(acct)
-                        } label: {
-                            if acct == model.account {
-                                Label(acct, systemImage: "checkmark")
-                            } else {
-                                Text(acct)
+                if let project = model.project {
+                    Text("Proyecto: \(project)")
+                }
+                Text("ADC: \(adcTitle)")
+                if let detail = detail(for: model.state, missingHint: "Instala con: brew install --cask google-cloud-sdk") {
+                    Text(detail)
+                }
+                if !model.loginInProgress {
+                    Button(needsLogin(model.state) ? "Iniciar sesión (gcloud auth login)" : "Volver a iniciar sesión en gcloud") {
+                        model.login(.gcloud(updateADC: false))
+                    }
+                    .keyboardShortcut("l")
+                    Button("Iniciar sesión + actualizar ADC") { model.login(.gcloud(updateADC: true)) }
+                    Button("Solo ADC (application-default login)") { model.login(.gcloudADC) }
+                }
+                if model.accounts.count > 1 {
+                    Menu("Cambiar cuenta") {
+                        ForEach(model.accounts, id: \.self) { acct in
+                            Button {
+                                model.switchAccount(acct)
+                            } label: {
+                                if acct == model.account {
+                                    Label(acct, systemImage: "checkmark")
+                                } else {
+                                    Text(acct)
+                                }
                             }
                         }
                     }
@@ -131,8 +143,8 @@ struct MenuContent: View {
             }
         }
 
-        if model.awsAvailable {
-            Divider()
+        if model.isEnabled(.aws) && model.awsAvailable {
+            if model.isEnabled(.gcloud) { Divider() }
             Section("AWS") {
                 if model.awsProfiles.isEmpty {
                     Text("Sin perfiles en ~/.aws/config")
@@ -156,6 +168,14 @@ struct MenuContent: View {
             .disabled(model.isRefreshing || model.loginInProgress)
         if let last = model.lastChecked {
             Text("Última verificación: \(last.formatted(date: .omitted, time: .shortened))")
+        }
+        Menu("Monitorear") {
+            ForEach(Provider.allCases) { provider in
+                Toggle(provider.displayName, isOn: Binding(
+                    get: { model.isEnabled(provider) },
+                    set: { model.setProvider(provider, enabled: $0) }
+                ))
+            }
         }
         Toggle("Abrir al iniciar sesión en la Mac", isOn: Binding(
             get: { model.launchAtLogin },

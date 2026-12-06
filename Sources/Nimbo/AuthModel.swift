@@ -39,6 +39,34 @@ struct AWSProfile: Identifiable, Equatable {
     var id: String { name }
 }
 
+/// A cloud whose session Nimbo can monitor. Which ones are on is saved per Mac in UserDefaults
+/// (`enabledProviders`), so each machine can watch only the clouds it uses.
+enum Provider: String, CaseIterable, Identifiable {
+    case gcloud
+    case aws
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .gcloud: return "Google Cloud"
+        case .aws: return "AWS"
+        }
+    }
+
+    static let defaultsKey = "enabledProviders"
+
+    /// Saved selection; every provider when nothing has been saved yet.
+    static func loadEnabled(_ defaults: UserDefaults = .standard) -> Set<Provider> {
+        guard let raw = defaults.stringArray(forKey: defaultsKey) else { return Set(allCases) }
+        return Set(raw.compactMap(Provider.init(rawValue:)))
+    }
+
+    static func saveEnabled(_ providers: Set<Provider>, _ defaults: UserDefaults = .standard) {
+        defaults.set(allCases.filter(providers.contains).map(\.rawValue), forKey: defaultsKey)
+    }
+}
+
 enum LoginTarget {
     case gcloud(updateADC: Bool)
     case gcloudADC
@@ -58,6 +86,8 @@ final class AuthModel: ObservableObject {
     @Published private(set) var awsAvailable = false
     @Published private(set) var awsProfiles: [AWSProfile] = []
 
+    @Published private(set) var enabledProviders: Set<Provider> = Provider.loadEnabled()
+
     @Published private(set) var lastChecked: Date?
     @Published private(set) var isRefreshing = false
     @Published private(set) var loginInProgress = false
@@ -71,8 +101,28 @@ final class AuthModel: ObservableObject {
 
     /// Worst state across every provider, for the menu bar icon.
     var overallState: AuthState {
-        let aws = awsProfiles.filter { !$0.neverConfigured }.map(\.state)
-        return ([state] + aws).max(by: { $0.severity < $1.severity }) ?? state
+        var states: [AuthState] = []
+        if isEnabled(.gcloud) { states.append(state) }
+        if isEnabled(.aws) { states += awsProfiles.filter { !$0.neverConfigured }.map(\.state) }
+        // Nothing to watch (or AWS without profiles yet): neutral icon.
+        return states.max(by: { $0.severity < $1.severity }) ?? (enabledProviders.isEmpty ? .checking : .valid)
+    }
+
+    func isEnabled(_ provider: Provider) -> Bool { enabledProviders.contains(provider) }
+
+    func setProvider(_ provider: Provider, enabled: Bool) {
+        if enabled { enabledProviders.insert(provider) } else { enabledProviders.remove(provider) }
+        Provider.saveEnabled(enabledProviders)
+        if !enabled {
+            // Forget the old status so a re-enable starts clean and no stale notifications fire.
+            switch provider {
+            case .gcloud:
+                state = .checking; adc = .unknown; account = nil; project = nil; accounts = []
+            case .aws:
+                awsAvailable = false; awsProfiles = []
+            }
+        }
+        Task { await refresh() }
     }
 
     init() {
@@ -107,8 +157,8 @@ final class AuthModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false; lastChecked = Date() }
 
-        async let gcloud: Void = refreshGCloud()
-        async let aws: Void = refreshAWS()
+        async let gcloud: Void = isEnabled(.gcloud) ? refreshGCloud() : ()
+        async let aws: Void = isEnabled(.aws) ? refreshAWS() : ()
         _ = await (gcloud, aws)
     }
 
